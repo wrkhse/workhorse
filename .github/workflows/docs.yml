@@ -396,8 +396,8 @@ jobs:
         run: bash .github/scripts/post-review.sh
       - name: Enforce review verdict
         if: >-
-          always() && steps.carry_forward.outputs.carried != 'true' &&
-          steps.post_review.outcome == 'success'
+          always() && (steps.carry_forward.outputs.carried == 'true' ||
+          steps.post_review.outcome == 'success')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
