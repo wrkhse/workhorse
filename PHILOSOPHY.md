@@ -151,6 +151,18 @@ time. The reasoning is in [Code separation](#design-a-framework) below.
 > Systems into Modules" (CACM, 1972); the single-responsibility principle
 > (Robert C. Martin, _Clean Code_).
 
+## Family direction
+
+The core API is the source of truth for selectable check kinds: proofs by
+kind, mutation tests, fuzz testing and swarm testing. Each kind enables or
+disables on its own. The CLI exposes that same API.
+
+A Luau script running in a barn stall through tack is the config version of
+the CLI. It imports and registers the available kinds, so a person or agent
+editing the file discovers what exists. A registry connection is intended;
+the barn connection is deliberate. ToML is an optional layer on top of the
+programmatic API.
+
 ## Design a framework
 
 As a framework author myself, I noticed a couple things from both building and how users use a framework.
