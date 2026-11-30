@@ -53,11 +53,11 @@ case "$d" in
     } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
     ;;
   fail)
-    printf '::error title=runner_loss_unrecovered::%s; job %s attempt %s. Required review-fixtures (macos-latest) stays failing; no skip was emitted and no further retry is made.\n' \
+    printf '::error title=runner_loss_unrecovered::%s; job %s attempt %s. Required review-fixtures (macos-latest) stays unsatisfied (cancelled); no skip was emitted and no further retry is made.\n' \
       "$why" "$job_id" "$attempt"
     {
       printf '%s\n' 'Infrastructure cause: the required check review-fixtures (macos-latest) could not start on a fresh runner.'
-      printf '%s\n' 'The required check stays red; no skip can satisfy the required context, and no further retry is made.'
+      printf '%s\n' 'The required check stays unsatisfied (cancelled); no skip can satisfy the required context, and no further retry is made.'
     } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
     exit 1
     ;;

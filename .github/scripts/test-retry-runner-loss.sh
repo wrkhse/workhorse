@@ -60,6 +60,11 @@ jobs_page() {
   jq -nc --argjson job "$1" '{total_count:1, jobs:[$job]}'
 }
 
+two_jobs_page() {
+  jq -nc --argjson first "$1" --argjson second "$2" \
+    '{total_count:2, jobs:[$first,$second]}'
+}
+
 decide() {
   local conclusion="$1" json="$2"
   printf '%s\n' "$json" | jq -rs --arg run_conclusion "$conclusion" -f "$decider"
@@ -86,6 +91,10 @@ check_decision 'attempt 2 runner loss' failure fail \
   "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")"
 check_decision 'attempt 2 loss in a cancelled run' cancelled fail \
   "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")"
+check_decision 'attempt 1 listed before attempt 2' failure fail \
+  "$(two_jobs_page \
+    "$(job "$name" completed '"cancelled"' 0 0 1 111)" \
+    "$(job "$name" completed '"cancelled"' 0 0 2 222)")"
 check_decision 'real macOS test failure' failure none \
   "$(jobs_page "$(job "$name" completed '"failure"' 4242 3 1 111)")"
 check_decision 'success' failure none \
@@ -181,8 +190,8 @@ run_wrapper() {
     bash "$wrapper" > "$out" 2>&1 || RC=$?
 }
 
-# A) an attempt-2 runner loss leaves the required check blocking, with the
-# infrastructure cause named; nothing is retried.
+# A) an attempt-2 runner loss leaves the required check unsatisfied (cancelled),
+# with the infrastructure cause named; nothing is retried.
 jobs=$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")
 : > "$summary"
 run_wrapper failure "$jobs"
@@ -195,11 +204,15 @@ grep -qF '::error title=runner_loss_unrecovered::' "$out" || {
   echo 'FAIL A: missing named error' >&2
   exit 1
 }
+grep -qF 'stays unsatisfied (cancelled)' "$out" || {
+  echo 'FAIL A: the required check is not named unsatisfied (cancelled)' >&2
+  exit 1
+}
 grep -qF 'no skip can satisfy the required context' "$summary" || {
   echo 'FAIL A: summary has no infrastructure cause' >&2
   exit 1
 }
-printf 'ok: attempt-2 runner loss stays blocking (no retry, named error, summary)\n'
+printf 'ok: attempt-2 runner loss leaves the required check unsatisfied (cancelled)\n'
 
 # B) a real macOS test failure still fails the workflow: no retry, no skip.
 jobs=$(jobs_page "$(job "$name" completed '"failure"' 4242 3 1 111)")
@@ -332,5 +345,40 @@ grep -qF '::error title=runner_loss_query_failed::' "$out" || {
   exit 1
 }
 printf 'ok: an unreadable jobs list fails by name without a rerun\n'
+
+# H) the retry path cannot turn a real macOS failure green: attempt 1 is a
+# runner loss and dispatches one rerun, the rerun reports a real test failure,
+# and that failure is left blocking with no second rerun and no error line.
+jobs=$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 1 111)")
+: > "$summary"
+run_wrapper failure "$jobs"
+[ "$RC" -eq 0 ] || {
+  printf 'FAIL H: expected rc 0 for the runner loss, got %s\n' "$RC" >&2
+  exit 1
+}
+calls=$(grep -c . "$log" || true)
+[ "$calls" -eq 1 ] || {
+  printf 'FAIL H: the runner loss made %s rerun calls, expected 1\n' "$calls" >&2
+  exit 1
+}
+jobs=$(jobs_page "$(job "$name" completed '"failure"' 4242 3 2 111)")
+run_wrapper failure "$jobs"
+[ "$RC" -eq 0 ] || {
+  printf 'FAIL H: expected rc 0 for the real failure, got %s\n' "$RC" >&2
+  exit 1
+}
+[ ! -s "$log" ] || {
+  echo 'FAIL H: a real macOS failure was rerun' >&2
+  exit 1
+}
+if grep -qF '::error title=' "$out"; then
+  echo 'FAIL H: an error annotation was emitted for a real macOS failure' >&2
+  exit 1
+fi
+grep -qF 'job produced a real result (failure), no retry' "$out" || {
+  echo 'FAIL H: the real failure was not named a real result' >&2
+  exit 1
+}
+printf 'ok: a rerun that reports a real macOS failure stays failing and is never rerun\n'
 
 printf 'ok: all runner-loss retry fixtures passed\n'

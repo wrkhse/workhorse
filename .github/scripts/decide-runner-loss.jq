@@ -20,7 +20,10 @@
     { decision: "error", job_id: null, attempt: null,
       why: "required fixtures job review-fixtures (macos-latest) not found in run" }
   else
-    $matches[0] as $job
+    # A list can hold more than one attempt of the same job. The newest attempt
+    # decides, whatever order the pages arrive in, so the bound cannot fall
+    # back to attempt 1 and rerun a second time.
+    ($matches | max_by(.run_attempt)) as $job
     | ($job.run_attempt // 0) as $attempt
     | (($job.steps // []) | length) as $steps
     | (($job.conclusion // "unknown")) as $result
