@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Offline named fixtures for decide-runner-loss.jq and retry-runner-loss.sh.
-# A stub gh serves synthesized jobs pages; no network and no real rerun happens.
+# Offline named fixtures for decide-runner-loss.jq and retry-runner-loss.sh,
+# plus wiring assertions for the watcher workflow. A stub gh serves synthesized
+# jobs pages; no network and no real rerun happens.
 root=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 wrapper="$root/.github/scripts/retry-runner-loss.sh"
 decider="$root/.github/scripts/decide-runner-loss.jq"
+docs="$root/.github/workflows/docs.yml"
+watcher="$root/.github/workflows/fixtures-retry.yml"
 
 [ -f "$wrapper" ] || {
   echo 'FAIL: retry-runner-loss.sh is missing' >&2
@@ -15,6 +18,12 @@ decider="$root/.github/scripts/decide-runner-loss.jq"
   echo 'FAIL: decide-runner-loss.jq is missing' >&2
   exit 1
 }
+for f in "$docs" "$watcher"; do
+  [ -f "$f" ] || {
+    printf 'FAIL: %s is missing\n' "$f" >&2
+    exit 1
+  }
+done
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -22,6 +31,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 name='review-fixtures (macos-latest)'
 stub="$tmp/gh"
 log="$tmp/calls.log"
+listlog="$tmp/list.log"
 out="$tmp/out"
 summary="$tmp/summary"
 RC=0
@@ -74,6 +84,8 @@ check_decision 'attempt 1 runner loss (runner_id null)' failure retry \
   "$(jobs_page "$(job "$name" completed '"cancelled"' null 0 1 111)")"
 check_decision 'attempt 2 runner loss' failure fail \
   "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")"
+check_decision 'attempt 2 loss in a cancelled run' cancelled fail \
+  "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")"
 check_decision 'real macOS test failure' failure none \
   "$(jobs_page "$(job "$name" completed '"failure"' 4242 3 1 111)")"
 check_decision 'success' failure none \
@@ -88,6 +100,38 @@ check_decision 'superseded run cancellation' cancelled none \
   "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 1 111)")"
 check_decision 'missing required job' failure error \
   "$(jobs_page "$(job static completed '"cancelled"' 0 0 1 999)")"
+check_decision 'missing required job in a cancelled run' cancelled error \
+  "$(jobs_page "$(job static completed '"cancelled"' 0 0 1 999)")"
+
+# --- watcher wiring ----------------------------------------------------------
+# The watcher runs default-branch code, so a wrong workflow name, a missing
+# permission or a missing start guard would leave every offline check green
+# while no retry ever happens.
+
+docs_name=$(awk '/^name: /{print $2; exit}' "$docs")
+[ "$docs_name" = Docs ] || {
+  printf 'FAIL: the Docs workflow is named %s; workflows: [Docs] would never match\n' \
+    "$docs_name" >&2
+  exit 1
+}
+
+assert_watcher() {
+  local pattern="$1" why="$2"
+  if ! grep -qF -- "$pattern" "$watcher"; then
+    printf 'FAIL: the watcher does not %s\n' "$why" >&2
+    exit 1
+  fi
+}
+
+assert_watcher 'workflows: [Docs]' 'name the Docs workflow as its trigger'
+assert_watcher 'types: [completed]' 'run only on a completed run'
+assert_watcher 'actions: write' 'grant the one write the rerun API needs'
+assert_watcher "workflow_run.conclusion == 'failure'" \
+  'start only for a failed or re-run run'
+assert_watcher 'workflow_run.run_attempt > 1' 'start for a run past its first attempt'
+assert_watcher 'head_repository.full_name == github.repository' \
+  'skip a run whose head is another repository'
+printf 'ok: the watcher names the Docs workflow, bounds its write, and guards its start\n'
 
 # --- stub gh ----------------------------------------------------------------
 
@@ -96,6 +140,7 @@ cat > "$stub" <<'STUB'
 set -u
 case "$*" in
   *--paginate*)
+    printf '%s\n' "$*" >> "${STUB_LIST_LOG:?}"
     if [ "${STUB_LIST_RC:-0}" -ne 0 ]; then
       echo 'stub: jobs query failed' >&2
       exit 1
@@ -121,6 +166,7 @@ run_wrapper() {
   local conclusion="$1" jobs="$2"
   printf '%s\n' "$jobs" > "$tmp/jobs.json"
   : > "$log"
+  : > "$listlog"
   RC=0
   GH="$stub" \
     REPO="wrkhse/workhorse" \
@@ -128,6 +174,7 @@ run_wrapper() {
     RUN_CONCLUSION="$conclusion" \
     STUB_JOBS_JSON="$tmp/jobs.json" \
     STUB_CALL_LOG="$log" \
+    STUB_LIST_LOG="$listlog" \
     STUB_LIST_RC="$STUB_LIST_RC" \
     STUB_RERUN_RC="$STUB_RERUN_RC" \
     GITHUB_STEP_SUMMARY="$summary" \
@@ -177,7 +224,8 @@ fi
 }
 printf 'ok: a real macOS test failure is not retried or skipped; the required check stays failing\n'
 
-# C) a verified attempt-1 runner loss dispatches exactly one rerun.
+# C) a verified attempt-1 runner loss dispatches exactly one rerun against the
+# latest attempt's jobs.
 jobs=$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 1 111)")
 : > "$summary"
 run_wrapper failure "$jobs"
@@ -192,6 +240,10 @@ calls=$(grep -c . "$log" || true)
 }
 grep -qF '/actions/jobs/111/rerun' "$log" || {
   echo 'FAIL C: rerun did not target job 111' >&2
+  exit 1
+}
+grep -qF 'jobs?filter=latest' "$listlog" || {
+  echo 'FAIL C: the jobs query does not ask for the latest attempt' >&2
   exit 1
 }
 grep -qF '::notice title=runner_loss_retry::' "$out" || {

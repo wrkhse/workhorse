@@ -19,6 +19,14 @@ jobs:
   retry:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The watcher starts only where a retry or a report is possible: a run that
+    # concluded failure, or any run past its first attempt. A successful first
+    # attempt has nothing to say, and a fork's run never gets this repository's
+    # write token.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.run_attempt > 1)
     # The sole write is one bounded single-job rerun, and only on a verified
     # zero-step runner-less cancellation of the required fixtures check.
     permissions:
@@ -29,12 +37,11 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      # The decision script retries only a zero-step, runner-less
-      # cancellation of a run that concluded failure, only on attempt 1, and
-      # never emits a skip. A run cancelled by concurrency is a superseded
-      # push, not a lost runner. On a second runner-less cancellation the
-      # required check stays unsatisfied and the script names the
-      # infrastructure cause.
+      # The decision script retries only a zero-step, runner-less cancellation
+      # of a run that concluded failure, only on attempt 1, and never emits a
+      # skip. A run cancelled by concurrency is a superseded push, not a lost
+      # runner. On a second runner-less cancellation the required check stays
+      # unsatisfied and the script names the infrastructure cause.
       - name: Retry a runner-less fixtures cancellation once
         shell: bash
         env:

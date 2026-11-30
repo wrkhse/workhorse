@@ -17,7 +17,10 @@ GH="${GH:-gh}"
 root=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 program="$root/.github/scripts/decide-runner-loss.jq"
 
-if ! pages=$("$GH" api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs"); then
+# filter=latest is the API default and names the intent: only the current
+# attempt's jobs are read, so a spent retry shows up as run_attempt 2.
+if ! pages=$("$GH" api --paginate \
+  "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest"); then
   printf '::error title=runner_loss_query_failed::could not read the jobs of run %s; the required check cannot be assessed\n' \
     "$RUN_ID"
   exit 1
