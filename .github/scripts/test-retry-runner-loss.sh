@@ -89,7 +89,7 @@ check_decision 'attempt 1 runner loss (runner_id null)' failure retry \
   "$(jobs_page "$(job "$name" completed '"cancelled"' null 0 1 111)")"
 check_decision 'attempt 2 runner loss' failure fail \
   "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")"
-check_decision 'attempt 2 loss in a cancelled run' cancelled fail \
+check_decision 'attempt 2 loss in a cancelled run' cancelled none \
   "$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")"
 check_decision 'attempt 1 listed before attempt 2' failure fail \
   "$(two_jobs_page \
@@ -114,8 +114,8 @@ check_decision 'missing required job in a cancelled run' cancelled error \
 
 # --- watcher wiring ----------------------------------------------------------
 # The watcher runs default-branch code, so a wrong workflow name, a missing
-# permission or a missing start guard would leave every offline check green
-# while no retry ever happens.
+# permission or an ineffective start guard would leave every offline check
+# green while no retry ever happens.
 
 docs_name=$(awk '/^name: /{print $2; exit}' "$docs")
 [ "$docs_name" = Docs ] || {
@@ -132,6 +132,14 @@ assert_watcher() {
   fi
 }
 
+assert_watcher_pattern() {
+  local pattern="$1" why="$2"
+  if ! grep -qE -- "$pattern" "$watcher"; then
+    printf 'FAIL: the watcher does not %s\n' "$why" >&2
+    exit 1
+  fi
+}
+
 assert_watcher 'workflows: [Docs]' 'name the Docs workflow as its trigger'
 assert_watcher 'types: [completed]' 'run only on a completed run'
 assert_watcher 'actions: write' 'grant the one write the rerun API needs'
@@ -140,6 +148,17 @@ assert_watcher "workflow_run.conclusion == 'failure'" \
 assert_watcher 'workflow_run.run_attempt > 1' 'start for a run past its first attempt'
 assert_watcher 'head_repository.full_name == github.repository' \
   'skip a run whose head is another repository'
+# The guard must be a job property, not a step key: a step-level if: sits eight
+# spaces deep and would be silent, while the job property sits at four.
+assert_watcher_pattern '^    if: >-$' \
+  'carry its start guard as a job property'
+assert_watcher_pattern \
+  '^      github\.event\.workflow_run\.head_repository\.full_name == github\.repository &&$' \
+  'guard on the same-repository head inside that job property'
+if grep -qE '^        if:' "$watcher"; then
+  echo 'FAIL: the watcher carries a step-level if:, which can never gate the job' >&2
+  exit 1
+fi
 printf 'ok: the watcher names the Docs workflow, bounds its write, and guards its start\n'
 
 # --- stub gh ----------------------------------------------------------------
@@ -190,8 +209,9 @@ run_wrapper() {
     bash "$wrapper" > "$out" 2>&1 || RC=$?
 }
 
-# A) an attempt-2 runner loss leaves the required check unsatisfied (cancelled),
-# with the infrastructure cause named; nothing is retried.
+# A) an attempt-2 runner loss in a failed run leaves the required check
+# unsatisfied (cancelled), with the infrastructure cause named; nothing is
+# retried.
 jobs=$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 2 111)")
 : > "$summary"
 run_wrapper failure "$jobs"
@@ -285,7 +305,7 @@ grep -qF '::error title=runner_loss_decision_error::' "$out" || {
 printf 'ok: an unverified result is refused without a rerun\n'
 
 # E) a superseded run cancellation carries the same empty job signature but is
-# not a lost runner, so it is never retried.
+# not a lost runner, so it is never retried or reported.
 jobs=$(jobs_page "$(job "$name" completed '"cancelled"' 0 0 1 111)")
 printf 'seed\n' > "$summary"
 run_wrapper cancelled "$jobs"

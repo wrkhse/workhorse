@@ -4,15 +4,17 @@
 # Input: a slurped array of jobs pages, plus --arg run_conclusion, the
 # workflow_run event's conclusion.
 #
-# Retry ONLY a verified zero-step, runner-less cancellation, once, on attempt 1
-# of a run that concluded failure. GitHub cancels a run's queued jobs when a
-# newer push supersedes it, and those jobs carry the same empty signature; a
-# superseded push is not a lost runner, so it is never retried.
+# A runner loss cancels only the job, so the run itself concludes failure (the
+# incident run 46421892296 is exactly that). A run that concluded cancelled is
+# a superseded push or a hand cancellation at whatever attempt, and that is
+# never a lost runner, so it is never retried and never reported as one.
 #
-# Attempt >= 2 is "fail" whatever the run concluded: the one retry is spent and
-# the required check must stay unsatisfied with the infrastructure cause named.
-# Real results (pass, fail, or a cancellation after steps ran) are never
-# retried. No branch emits a skip: no skip can satisfy the required context.
+# Retry ONLY a verified zero-step, runner-less cancellation, once, on attempt 1
+# of a run that concluded failure. Attempt >= 2 of a failed run is "fail": the
+# one retry is spent and the required check must stay unsatisfied with the
+# infrastructure cause named. Real results (pass, fail, or a cancellation after
+# steps ran) are never retried. No branch emits a skip: no skip can satisfy the
+# required context.
 
 [ .[] | .jobs[] ] as $jobs
 | ([$jobs[] | select(.name == "review-fixtures (macos-latest)")]) as $matches
@@ -31,15 +33,15 @@
        ($result == "cancelled") and
        (($job.runner_id // 0) == 0) and
        ($steps == 0)) as $loss
-    | if $loss and $attempt >= 2 then
-        { decision: "fail", job_id: $job.id, attempt: $attempt,
-          why: "verified zero-step runner-less cancellation persisted on attempt \($attempt); no further retry" }
-      elif $loss and $attempt == 1 and $run_conclusion == "failure" then
+    | if $loss and $run_conclusion == "failure" and $attempt == 1 then
         { decision: "retry", job_id: $job.id, attempt: $attempt,
           why: "verified zero-step runner-less cancellation on attempt 1" }
+      elif $loss and $run_conclusion == "failure" then
+        { decision: "fail", job_id: $job.id, attempt: $attempt,
+          why: "verified zero-step runner-less cancellation persisted on attempt \($attempt); no further retry" }
       elif $loss then
         { decision: "none", job_id: $job.id, attempt: $attempt,
-          why: "the run concluded \($run_conclusion); a superseded run cancellation is not a lost runner" }
+          why: "the run concluded \($run_conclusion) at attempt \($attempt); a superseded or cancelled run is not a lost runner" }
       else
         { decision: "none", job_id: $job.id, attempt: $attempt,
           why: "job produced a real result (\($result)), no retry" }
