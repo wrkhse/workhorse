@@ -1,0 +1,45 @@
+name: Fixtures retry
+
+# workflow_run runs in the default branch's context, so the checkout below is
+# trusted code, not the code from the run being watched.
+on:
+  workflow_run:
+    workflows: [Docs]
+    types: [completed]
+
+permissions:
+  contents: read
+
+# One watcher per run, so only one rerun can be dispatched for a given run.
+concurrency:
+  group: fixtures-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The sole write is one bounded single-job rerun, and only on a verified
+    # zero-step runner-less cancellation of the required fixtures check.
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      # The decision script retries only a zero-step, runner-less
+      # cancellation of a run that concluded failure, only on attempt 1, and
+      # never emits a skip. A run cancelled by concurrency is a superseded
+      # push, not a lost runner. On a second runner-less cancellation the
+      # required check stays unsatisfied and the script names the
+      # infrastructure cause.
+      - name: Retry a runner-less fixtures cancellation once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: bash .github/scripts/retry-runner-loss.sh

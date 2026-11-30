@@ -497,3 +497,10 @@ jobs:
       - name: Verdict enforcement fixture
         shell: /bin/bash --noprofile --norc -eo pipefail {0}
         run: /bin/bash .github/scripts/test-enforce-verdict.sh
+      # This offline fixture proves the bounded runner-loss decision: an
+      # attempt-1 loss dispatches exactly one rerun, an attempt-2 loss leaves
+      # the required check unsatisfied with a named error and no rerun, and a
+      # real macOS test failure is not retried or skipped.
+      - name: Runner-loss retry fixture
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        run: /bin/bash .github/scripts/test-retry-runner-loss.sh
