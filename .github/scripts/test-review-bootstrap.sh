@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Temporary red-dependency proof: make the required static job fail so the
+# review guard must name the failing dependency by name.
+echo "::error::proof: static dependency deliberately failed"
+exit 1
 
 root=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 # Find the one workflow that owns the review job; repos do not all name it
