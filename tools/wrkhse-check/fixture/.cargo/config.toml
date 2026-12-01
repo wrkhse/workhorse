@@ -1,0 +1,5 @@
+# fetch runs outside /work with --manifest-path, so it must ignore this repo
+# config: a dead proxy makes any networked fetch that reads it fail. Offline
+# kinds read it but never use http.
+[http]
+proxy = "http://127.0.0.1:9"
