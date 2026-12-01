@@ -48,8 +48,8 @@ can't remove without the project stopping being itself, and the part that can
 be extended without end. I strip the core until nothing more can go.
 Everything else is built outward and plugs into it. Extensions load at run
 time, and connections are how people, programs and agents reach it. In
-sourcefed, a plugin is a Luau hook the daemon runs in a barn stall, while the
-CLI connects to it.
+sourcefed, a Rust plugin declares an event hook; barn runs its scripted logic
+in a stall, while tack connects it to the CLI and agents.
 
 ```mermaid
 flowchart TB
@@ -65,13 +65,13 @@ flowchart TB
 This is how I think about each project's design, including pieces that are
 not built yet:
 
-| Project   | Core                                                                                        | Extensions                                                                                           | Connections                                                                             | Status                                                                                     |
-| --------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| tack      | a universal agent adapter: one plugin, every harness                                        | modules its compiler builds in: barn-stall, skills, transports, client, opt-in sdk; modules from git | harness adapters for OpenCode, Pi, Claude Code and Codex; MCP server; CLI               | Four harness adapters shipped (v0.1.0-rc.6): OpenCode, Claude Code, Pi, Codex; MCP planned |
-| barn      | a sandbox and runtime-stall engine                                                          | stalls, one per tool, plus runtimes (Luau first; QuickJS or V8 later)                                | tack launches it as a program; tools use its stalls; `control` JSON-RPC; listeners; CLI | slice 1 in progress (#21); runtime stalls planned (#23)                                    |
-| sourcefed | a source event manager: takes in events from every source and feeds them on                 | Luau sources; plugins such as Chauffeur's triage hook                                                | tack: agent tools, MCP, CLI, client                                                     | TypeScript version live; sourcefed-core prerelease core-v0.1.0-rc.1 (#86 still open)       |
-| Chauffeur | a judgment engine: classifies or judges input against the schema and parameters you give it | rules, rulebooks, judges; Luau facts and plugins                                                     | tack: harness adapters, CLI, `ask_chauffeur`; sourcefed sdk hooks                       | Rust core in progress (#57)                                                                |
-| atelier   | fast contained CI, a versioned results file, one check per gate                             | presets write results; opt-in apps read them or request runs via sourcefed                           | agents through tack; moon and GitHub checks                                             | presets shipped (#87); metrics (#88) and review (#89) open                                 |
+| Project   | Core                                                                                        | Extensions                                                                     | Connections                                                    | Status                                                                          |
+| --------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| tack      | a universal agent adapter: one plugin, every harness                                        | Rust plugin builder; daemon, client, skills and transport modules              | generated harness adapters, framed channel, MCP server and CLI | Four harness adapters shipped (v0.1.0-rc.6); plugin boundary planned (#23, #89) |
+| barn      | a sandbox and runtime-stall engine                                                          | typed stalls and per-plugin config, Luau and JavaScript runtimes               | tack connects to barn; `control` JSON-RPC; listeners; CLI      | slice 1 in progress (#21); runtime stalls planned (#23)                         |
+| sourcefed | a source event manager: takes in events from every source and feeds them on                 | Rust-defined sources and hooks with scripted logic, including Chauffeur triage | tack: agent tools, MCP, CLI, client                            | TypeScript version live; sourcefed-core prerelease core-v0.1.0-rc.1 (#86 open)  |
+| Chauffeur | a judgment engine: classifies or judges input against the schema and parameters you give it | rules, rulebooks, judges and Rust-defined plugins with scripted logic          | tack: harness adapters, CLI, `ask_chauffeur`; sourcefed hooks  | Rust core in progress (#57)                                                     |
+| atelier   | fast contained CI, a versioned results file, one check per gate                             | presets write results; opt-in apps read them or request runs via sourcefed     | agents through tack; moon and GitHub checks                    | presets shipped (#87); metrics (#88) and review (#89) open                      |
 
 tack is how tools reach agents: sourcefed and Chauffeur are tools built on tack,
 so their connections are the ones tack builds. atelier's core runs contained CI
@@ -82,36 +82,57 @@ request runs through sourcefed, each with its own permissions: metrics history,
 visualizer, review, docs gate and sweep, simplify, builder. atelier has no plugins;
 agents reach it through tack. The design is in
 [atelier#1](https://github.com/wrkhse/atelier/issues/1).
-barn is the sandbox and runtime-stall engine. tack runs barn as its own
-program: it launches the barn binary, which starts the stall and returns the
-host endpoint, a socket path and single-use token, over a pipe. tack talks to
-barn through barn-stall's framed protocol; barn-stall is tack's only barn
-dependency. Chauffeur and sourcefed run their Luau in barn stalls. Plugin code
-runs only in barn's runtime stalls: supervised, sandboxed processes that speak
-tack's framed NDJSON protocol. No runtime loads into tack's daemon. Projects
-extend each other the same way they extend themselves: Chauffeur's triage
-plugin runs on sourcefed through tack's sdk hooks.
 
-Where things run:
+Rust defines and guarantees; only logic is scripted; barn runs it; tack connects it.
+
+The plugin boundary design is in
+[workhorse#55](https://github.com/wrkhse/workhorse/issues/55),
+[barn#23](https://github.com/wrkhse/barn/issues/23),
+[tack#23](https://github.com/wrkhse/tack/issues/23) and
+[tack#89](https://github.com/wrkhse/tack/issues/89). Its implementation is
+planned.
+
+Plugins are defined in Rust; each project has its own plugin crate. The
+project's Core implements the stall library's Core trait with `install` and
+an async `handle` using a mutable `Cx`. barn runs `Stall<C: Core>` with the
+project's Core.
+
+barn is the sole daemon and owns instance state, sandboxing, runtimes, grants,
+secrets, limits, reload and placement. Its workspace packages are host, stall,
+config, luau, js and exec. The config runtime reads TOML, JSON or YAML per
+plugin instance. Luau and JavaScript are the logic runtimes. Each plugin
+instance selects its runtimes and configuration format. The design requires
+signed stall binaries. barn watches declared hot logic, retains
+state across old and new VMs, and lets in-flight calls finish; structural
+changes require a rebuild.
+
+tack owns hook semantics, the five verdicts (allow, deny, rewrite, annotate
+and drop), and a Rust Plugin builder with daemon, client, skills and transport
+modules. It generates harness adapters and connects them to barn over one
+framed channel. tack owns no state, VM or configuration parsing. Chauffeur's
+triage plugin extends sourcefed through tack hooks.
+
+Where things run in the planned boundary:
 
 ```mermaid
 flowchart LR
-    A["Agents<br/>OpenCode, Claude Code,<br/>Pi, Codex"] --> T["tack<br/>adapter + daemon"]
-    T --> B["barn<br/>sandbox + enforcement"]
-    B --> SFT["tool stall:<br/>sourcefed"]
-    B --> CHT["tool stall:<br/>Chauffeur"]
-    B --> RT["runtime stalls<br/>Luau: plugins, rules, filters"]
+    A["Agents<br/>OpenCode, Claude Code,<br/>Pi, Codex"] -->|"hooks"| T["tack<br/>generated adapters"]
+    T -->|"framed channel"| B["barn daemon<br/>sandbox + state"]
+    B -->|"runs"| Core
+    subgraph Stall["Sandboxed typed stall"]
+        Core["Rust typed Core"] -->|"executes"| Logic["Rust-declared logic<br/>Luau or JavaScript"]
+    end
 ```
 
-An event reaching an agent:
+A planned event reaching an agent:
 
 ```mermaid
 flowchart LR
     SRC["Sources: GitHub, Jira,<br/>Slack, timers, feeds"] --> SF["sourcefed"]
-    SF --> EB["eventBefore<br/>tack sdk module"]
-    EB --> CH["Chauffeur triage<br/>in a Luau stall"]
-    CH --> R["deliver, drop<br/>or annotate"]
-    R --> T["tack"]
+    SF --> EB["eventBefore<br/>tack hook"]
+    EB --> CH["Chauffeur triage<br/>in barn"]
+    CH -->|"drop"| Drop["event dropped"]
+    CH -->|"deliver or annotate"| T["tack"]
     T --> AG["agent session"]
 ```
 
@@ -153,15 +174,15 @@ time. The reasoning is in [Code separation](#design-a-framework) below.
 
 ## Family direction
 
-The core API is the source of truth for selectable check kinds: proofs by
+The following selection design is planned.
+The Rust core API is the source of truth for selectable check kinds: proofs by
 kind, mutation tests, fuzz testing and swarm testing. Each kind enables or
-disables on its own. The CLI exposes that same API.
+disables on its own. Rust declares the CLI and discoverable kinds; the CLI
+exposes that same API.
 
-A Luau script running in a barn stall through tack is the config version of
-the CLI. It imports and registers the available kinds, so a person or agent
-editing the file discovers what exists. A registry connection is intended;
-the barn connection is deliberate. ToML is an optional layer on top of the
-programmatic API.
+The registry lists the kinds the API exposes, so CLI and logic authors can
+discover them. barn runs declared Luau selection logic, and tack connects it.
+TOML is an optional layer on top of the programmatic API.
 
 ## Design a framework
 
