@@ -8,8 +8,9 @@ if [[ -z "${CI:-}" ]]; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CLI="$ROOT/tools/wrkhse-check/wrkhse-check"
-FIXTURE="$ROOT/tools/wrkhse-check/fixture"
+DIR="$ROOT/tools/wrkhse-check"
+CLI="$DIR/wrkhse-check"
+FIXTURE="$DIR/fixture"
 export WRKHSE_CHECK_CONTEXT=default
 export WRKHSE_CHECK_CPUS=4
 
@@ -48,8 +49,12 @@ expect_exit() {
   echo "ok: $label (exit $got)"
 }
 
-docker build -t wrkhse-check:rust "$ROOT/tools/wrkhse-check"
+# expect_stderr <text> <label>: the last expect_exit's stderr holds text.
+expect_stderr() {
+  grep -qF -- "$1" "$work/stderr" || fail "$2: stderr lacks '$1'"
+}
 
+# Usage and env refusals come before the image check, so need no image.
 expect_exit 2 'usage: no args' -- python3 "$CLI"
 expect_exit 2 'usage: unknown kind' -- python3 "$CLI" "$FIXTURE" mutants
 expect_exit 2 'usage: extra arg' -- python3 "$CLI" "$FIXTURE" check extra
@@ -57,13 +62,44 @@ expect_exit 2 'usage: cpus 7' -- \
   env WRKHSE_CHECK_CPUS=7 python3 "$CLI" "$FIXTURE" fmt
 expect_exit 2 'usage: bad context' -- \
   env WRKHSE_CHECK_CONTEXT=other python3 "$CLI" "$FIXTURE" fmt
+expect_exit 2 'usage: default context outside CI' -- \
+  env -u CI WRKHSE_CHECK_CONTEXT=default python3 "$CLI" "$FIXTURE" fmt
+expect_stderr 'accepted only in CI' 'usage: default context outside CI'
+expect_exit 2 'usage: cpus four digits' -- \
+  env WRKHSE_CHECK_CPUS=0007 python3 "$CLI" "$FIXTURE" fmt
+expect_stderr 'WRKHSE_CHECK_CPUS' 'usage: cpus four digits'
+huge="$(printf '9%.0s' {1..5000})"
+expect_exit 2 'usage: cpus 5000 digits' -- \
+  env WRKHSE_CHECK_CPUS="$huge" python3 "$CLI" "$FIXTURE" fmt
+expect_exit 2 'usage: cpus arabic-indic digit' -- \
+  env WRKHSE_CHECK_CPUS='٣' python3 "$CLI" "$FIXTURE" fmt
+expect_exit 2 'usage: queue timeout 901' -- \
+  env WRKHSE_CHECK_QUEUE_TIMEOUT=901 python3 "$CLI" "$FIXTURE" fmt
+
+# CI stays set here: the image checks run with context default.
+recipe="$(cat "$DIR/Dockerfile" "$DIR/preflight.sh" | sha256sum | cut -d' ' -f1)"
+
+docker build -t wrkhse-check:rust "$DIR"
+expect_exit 78 'stale image refused' -- python3 "$CLI" "$FIXTURE" fmt
+expect_stderr 'is stale' 'stale image refused'
+
+docker image rm wrkhse-check:rust
+expect_exit 78 'missing image refused' -- python3 "$CLI" "$FIXTURE" fmt
+expect_stderr 'is missing' 'missing image refused'
+
+docker build --build-arg WRKHSE_CHECK_RECIPE="$recipe" \
+  -t wrkhse-check:rust "$DIR"
 
 docker volume rm -f wrkhse-check-cargo-registry wrkhse-check-cargo-git
 
-expect_exit 101 'offline check before fetch' -- \
+expect_exit 78 'offline check before fetch refused' -- \
   python3 "$CLI" "$FIXTURE" check
+expect_stderr 'crate cache is empty' 'offline check before fetch refused'
+
+# fetch also proves the fixture's dead-proxy .cargo/config.toml is ignored.
 expect_exit 0 'fetch' -- python3 "$CLI" "$FIXTURE" fetch
 
+# test also proves the shared caches are mounted read-only.
 for kind in fmt check clippy test; do
   expect_exit 0 "$kind" -- python3 "$CLI" "$FIXTURE" "$kind"
 done
@@ -95,8 +131,7 @@ done
 
 expect_exit 75 'queue timeout' -- \
   env WRKHSE_CHECK_QUEUE_TIMEOUT=3 python3 "$CLI" "$FIXTURE" fmt
-grep -qF 'queue timeout' "$work/stderr" \
-  || fail "queue timeout: stderr lacks 'queue timeout'"
+expect_stderr 'queue timeout' 'queue timeout'
 
 kill "$holder_pid"
 wait "$holder_pid" 2> /dev/null || true

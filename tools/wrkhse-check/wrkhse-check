@@ -5,20 +5,27 @@
 
 Local results are advisory. CI at the final head is the proof, and until the
 owner approves otherwise the CI-only rule stays in force. The engine is kiri,
-reached with docker --context kiri; CI runners set WRKHSE_CHECK_CONTEXT to
-default.
+reached with docker --context kiri.
 
-Environment (each may only lower a limit):
-    WRKHSE_CHECK_CONTEXT        kiri (default) or default
+Environment:
     WRKHSE_CHECK_CPUS           1..6, default 6 (--cpus and CARGO_BUILD_JOBS)
     WRKHSE_CHECK_QUEUE_TIMEOUT  1..900 seconds, default 900
+    WRKHSE_CHECK_CONTEXT        kiri (default) or default
+
+WRKHSE_CHECK_CPUS and WRKHSE_CHECK_QUEUE_TIMEOUT may only lower a limit.
+WRKHSE_CHECK_CONTEXT=default switches to the runner's Docker engine and is
+refused unless CI=true.
 
 Exit codes:
     0 or the container's code   the check ran
     2                           usage or configuration error
     70                          sandbox preflight failed in the container
     75                          queue timeout: no free slot in time
+    78                          image missing or stale, or crate cache not
+                                fetched yet
     124                         the check hit its time limit
+    137                         killed: the time limit's SIGKILL or the
+                                out-of-memory killer (the wrapper names which)
     128+n                       interrupted by signal n
     1                           any other failure
 """
@@ -54,14 +61,17 @@ MEMORY_BYTES = 8 * 1024**3
 MEMORY = f"{MEMORY_BYTES // 1024**3}g"
 PIDS_LIMIT = 1024
 CPU_PERIOD = 100000
-CONTAINER_USER = "10001:10001"
-TMP_SIZE = "2g"
+CONTAINER_UID = 10001
+CONTAINER_USER = f"{CONTAINER_UID}:{CONTAINER_UID}"
+TMP_BYTES = 2 * 1024**3
+TMP_SIZE = f"{TMP_BYTES // 1024**3}g"
 
 HOST_GRACE_SEC = 60
 KILL_AFTER_SEC = 20
 DOCKER_CALL_TIMEOUT_SEC = 60
 CLEANUP_TIMEOUT_SEC = 90
 DRAIN_SEC = 10
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 REGISTRY_VOLUME = "wrkhse-check-cargo-registry"
 GIT_VOLUME = "wrkhse-check-cargo-git"
@@ -82,6 +92,7 @@ class Check:
     timeout_sec: int
     argv: tuple[str, ...]
     network: str = "none"
+    workdir: str = "/work"
 
 
 CHECKS = {
@@ -103,8 +114,20 @@ CHECKS = {
     "test": Check(
         1800, ("cargo", "test", "--locked", "--offline", "--workspace")
     ),
-    # fetch runs no build scripts; it is the only kind with network.
-    "fetch": Check(600, ("cargo", "fetch", "--locked"), network="bridge"),
+    # fetch runs no build scripts; it is the only kind with network. Cargo
+    # reads .cargo/config.toml from the working directory upward, so fetch
+    # runs from / with an explicit manifest: a repo's credential-process,
+    # source replacement, proxy or git-fetch-with-cli never reach the one
+    # networked kind.
+    "fetch": Check(
+        600,
+        (
+            "cargo", "fetch", "--locked",
+            "--manifest-path", "/work/Cargo.toml",
+        ),
+        network="bridge",
+        workdir="/",
+    ),
 }
 
 
@@ -136,10 +159,19 @@ def bounded_int(env: dict, name: str, high: int) -> int:
     if raw is None:
         return high
 
-    if not re.fullmatch(r"[0-9]+", raw) or not 1 <= int(raw) <= high:
-        raise CheckError(f"{name} must be an integer from 1 to {high}", 2)
+    message = f"{name} must be an integer from 1 to {high}"
 
-    return int(raw)
+    # Checked before int(), which accepts signs, spaces, underscores and
+    # non-ASCII digits.
+    if not (1 <= len(raw) <= 3 and raw.isascii() and raw.isdigit()):
+        raise CheckError(message, 2)
+
+    value = int(raw)
+
+    if not 1 <= value <= high:
+        raise CheckError(message, 2)
+
+    return value
 
 
 def load_settings(env: dict) -> Settings:
@@ -147,6 +179,13 @@ def load_settings(env: dict) -> Settings:
 
     if context not in CONTEXTS:
         raise CheckError("WRKHSE_CHECK_CONTEXT must be kiri or default", 2)
+
+    if context == "default" and env.get("CI") != "true":
+        raise CheckError(
+            "WRKHSE_CHECK_CONTEXT=default selects the runner's own Docker "
+            "engine and is accepted only in CI (CI=true)",
+            2,
+        )
 
     return Settings(
         context=context,
@@ -157,8 +196,7 @@ def load_settings(env: dict) -> Settings:
 
 @dataclass
 class Handles:
-    waiter: subprocess.Popen | None = None
-    logs: subprocess.Popen | None = None
+    attach: subprocess.Popen | None = None
 
 
 def parse_args(argv: list[str]) -> tuple[str, str]:
@@ -248,22 +286,53 @@ def first_line(text: str) -> str:
     return lines[0] if lines else "no output"
 
 
-def ensure_image(docker: tuple[str, ...], settings: Settings) -> None:
-    probe = run_docker(
-        docker, ["image", "inspect", "--format", "{{.Id}}", IMAGE]
-    )
+def image_recipe(here: Path) -> str:
+    recipe = hashlib.sha256()
+    recipe.update((here / "Dockerfile").read_bytes())
+    recipe.update((here / "preflight.sh").read_bytes())
 
-    if probe.returncode == 0:
+    return recipe.hexdigest()
+
+
+def ensure_image(docker: tuple[str, ...], settings: Settings) -> None:
+    here = Path(__file__).resolve().parent
+    want = image_recipe(here)
+    label = '{{index .Config.Labels "dev.wrkhse.check.recipe"}}'
+    probe = run_docker(docker, ["image", "inspect", "--format", label, IMAGE])
+    got = probe.stdout.strip()
+
+    if probe.returncode == 0 and got == want:
         return
 
-    here = Path(__file__).resolve().parent
+    if probe.returncode != 0:
+        problem = f"image {IMAGE} is missing"
+    else:
+        shown = got if got and got != "<no value>" else "none"
+        problem = f"image {IMAGE} is stale (recipe {shown}, want {want})"
 
     raise CheckError(
-        f"image {IMAGE} is not available ({first_line(probe.stderr)}).\n"
-        f"Build it once: docker --context {settings.context} build "
-        f"-t {IMAGE} {here}",
-        1,
+        f"{problem}\n"
+        f"Build it: docker --context {settings.context} build "
+        f"--build-arg WRKHSE_CHECK_RECIPE={want} -t {IMAGE} {here}",
+        78,
     )
+
+
+def ensure_caches(docker: tuple[str, ...], check: Check) -> None:
+    # Offline kinds mount the caches read-only. Letting one create them
+    # would leave volumes a later fetch as uid 10001 cannot write, so only
+    # fetch creates them.
+    if check.network != "none":
+        return
+
+    probe = run_docker(
+        docker, ["volume", "inspect", REGISTRY_VOLUME, GIT_VOLUME]
+    )
+
+    if probe.returncode != 0:
+        raise CheckError(
+            "crate cache is empty: run 'wrkhse-check <repo> fetch' first", 78
+        )
 
 
 def open_state_dir() -> None:
@@ -353,6 +422,8 @@ def container_env(check: Check, settings: Settings) -> dict[str, str]:
         "WRKHSE_EXPECT_PIDS": str(PIDS_LIMIT),
         "WRKHSE_EXPECT_CPU_QUOTA": str(settings.cpus * CPU_PERIOD),
         "WRKHSE_EXPECT_NETWORK": check.network,
+        "WRKHSE_EXPECT_UID": str(CONTAINER_UID),
+        "WRKHSE_EXPECT_TMP_BYTES": str(TMP_BYTES),
     }
 
     if check.network == "none":
@@ -366,6 +437,10 @@ def build_create_args(
 ) -> list[str]:
     registry = "/usr/local/cargo/registry"
     git = "/usr/local/cargo/git"
+    # cargo fetch unpacks registry crates and checks out git dependencies,
+    # so offline kinds never write there. Read-only caches stop repo A's
+    # build.rs or proc-macro from changing sources repo B compiles.
+    cache = ",readonly" if check.network == "none" else ""
     args = [
         "container", "create",
         "--name", name,
@@ -382,11 +457,11 @@ def build_create_args(
         "--init",
         "--user", CONTAINER_USER,
         "--tmpfs", f"/tmp:rw,exec,nosuid,size={TMP_SIZE}",
-        "--workdir", "/work",
+        "--workdir", check.workdir,
         "--mount", f"type=bind,source={repo},target=/work,readonly",
         "--mount", f"type=volume,source={target_volume(repo)},target=/target",
-        "--mount", f"type=volume,source={REGISTRY_VOLUME},target={registry}",
-        "--mount", f"type=volume,source={GIT_VOLUME},target={git}",
+        "--mount", f"type=volume,source={REGISTRY_VOLUME},target={registry}{cache}",
+        "--mount", f"type=volume,source={GIT_VOLUME},target={git}{cache}",
     ]
 
     for key, value in container_env(check, settings).items():
@@ -400,11 +475,36 @@ def build_create_args(
     return args
 
 
-def await_exit(handles: Handles, check: Check) -> int:
+def report_exit(check: Check, code: int, oom: bool) -> None:
+    if oom:
+        print(
+            "wrkhse-check: killed by the out-of-memory killer at "
+            f"{MEMORY_BYTES // 1024**3} GB",
+            file=sys.stderr,
+        )
+    elif code == 137:
+        print(
+            f"wrkhse-check: check killed after its {check.timeout_sec}s limit "
+            "(SIGKILL after --kill-after)",
+            file=sys.stderr,
+        )
+    elif code == 124:
+        print(
+            f"wrkhse-check: check hit its {check.timeout_sec}s limit inside "
+            "the container",
+            file=sys.stderr,
+        )
+    elif code == 70:
+        print("wrkhse-check: sandbox preflight failed", file=sys.stderr)
+
+
+def await_exit(
+    docker: tuple[str, ...], name: str, handles: Handles, check: Check
+) -> int:
     host_timeout = check.timeout_sec + HOST_GRACE_SEC
 
     try:
-        out, _ = handles.waiter.communicate(timeout=host_timeout)
+        handles.attach.wait(timeout=host_timeout)
     except subprocess.TimeoutExpired:
         print(
             f"wrkhse-check: container exceeded {host_timeout}s, killing it",
@@ -413,19 +513,23 @@ def await_exit(handles: Handles, check: Check) -> int:
 
         return 124
 
-    try:
-        code = int(out.strip())
-    except ValueError as err:
-        raise CheckError("could not read the container exit status", 1) from err
+    # The attach child's own status is not trusted: the engine's record is.
+    state_format = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}"
+    state = run_docker(
+        docker, ["container", "inspect", "--format", state_format, name]
+    )
+    fields = state.stdout.split()
 
-    if code == 124:
-        print(
-            f"wrkhse-check: check hit its {check.timeout_sec}s limit inside "
-            "the container",
-            file=sys.stderr,
-        )
-    elif code == 70:
-        print("wrkhse-check: sandbox preflight failed", file=sys.stderr)
+    if state.returncode != 0 or len(fields) != 3 or not fields[1].isdigit():
+        raise CheckError("could not read the container exit status", 1)
+
+    status, code_text, oom = fields
+
+    if status == "created":
+        raise CheckError("docker start failed; the container never ran", 1)
+
+    code = int(code_text)
+    report_exit(check, code, oom == "true")
 
     return code
 
@@ -441,30 +545,17 @@ def execute(
             f"docker create failed: {first_line(created.stderr)}", 1
         )
 
-    started = run_docker(docker, ["container", "start", name])
-
-    if started.returncode != 0:
-        raise CheckError(
-            f"docker start failed: {first_line(started.stderr)}", 1
-        )
-
-    # The waiter inherits the slot lock and outlives this process, so the
-    # slot stays held until the container has genuinely stopped.
-    handles.waiter = subprocess.Popen(
-        [*docker, "container", "wait", name],
+    # One child starts the container and streams its output. It inherits
+    # the slot lock before the container starts and outlives this process,
+    # so the slot stays held until the container has genuinely stopped.
+    handles.attach = subprocess.Popen(
+        [*docker, "container", "start", "--attach", name],
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
         pass_fds=(lock_fd,),
         start_new_session=True,
     )
-    handles.logs = subprocess.Popen(
-        [*docker, "container", "logs", "--follow", name],
-        stdin=subprocess.DEVNULL,
-    )
 
-    return await_exit(handles, check)
+    return await_exit(docker, name, handles, check)
 
 
 def stop_process(proc: subprocess.Popen | None) -> None:
@@ -478,10 +569,14 @@ def stop_process(proc: subprocess.Popen | None) -> None:
         proc.wait()
 
 
-def cleanup(docker: tuple[str, ...], name: str, handles: Handles) -> None:
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+def ignore_signals() -> None:
+    for signum in SIGNALS:
         signal.signal(signum, signal.SIG_IGN)
 
+
+def remove_container(
+    docker: tuple[str, ...], name: str, handles: Handles
+) -> None:
     # kill fails when the container is not running: only created, already
     # stopped, or never existed. Waiting then is pointless, and docker wait
     # on a created container blocks until the timeout, so wait only after a
@@ -500,18 +595,32 @@ def cleanup(docker: tuple[str, ...], name: str, handles: Handles) -> None:
                 file=sys.stderr,
             )
 
-    stop_process(handles.logs)
     removed = run_docker(
         docker, ["container", "rm", "--force", "--volumes", name]
     )
     gone = removed.returncode == 0 or "No such container" in removed.stderr
 
     if gone:
-        stop_process(handles.waiter)
+        stop_process(handles.attach)
     else:
         print(
             f"wrkhse-check: could not remove container {name}: "
             f"{first_line(removed.stderr)}. Remove it by hand.",
+            file=sys.stderr,
+        )
+
+
+def cleanup(docker: tuple[str, ...], name: str, handles: Handles) -> None:
+    ignore_signals()
+
+    # Cleanup runs in a finally block; an exception here would replace the
+    # exit code and print a traceback.
+    try:
+        remove_container(docker, name, handles)
+    except Exception as err:
+        print(
+            f"wrkhse-check: cleanup of {name} failed: "
+            f"{type(err).__name__}: {err}",
             file=sys.stderr,
         )
 
@@ -530,9 +639,6 @@ def run_container(
     handles = Handles()
 
     try:
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(signum, raise_interrupted)
-
         record_holder(
             lock_fd, f"pid={os.getpid()} container={name} {kind} {repo}"
         )
@@ -573,6 +679,7 @@ def run(argv: list[str]) -> int:
     repo = resolve_repo(repo_arg)
     docker = find_docker(settings)
     ensure_image(docker, settings)
+    ensure_caches(docker, CHECKS[kind])
     slot, lock_fd = acquire_slot(settings.queue_timeout_sec)
     prune_stale(docker)
 
@@ -580,17 +687,29 @@ def run(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
-    try:
-        code = run(argv)
-    except CheckError as err:
-        print(f"wrkhse-check: {err}", file=sys.stderr)
-        code = err.code
-    except KeyboardInterrupt:
-        code = 130
-    except OSError as err:
-        print(f"wrkhse-check: {err}", file=sys.stderr)
-        code = 1
+    # Installed before anything else, so every signal from here on unwinds
+    # through the handlers below and the banner.
+    for signum in SIGNALS:
+        signal.signal(signum, raise_interrupted)
 
+    try:
+        try:
+            code = run(argv)
+        except CheckError as err:
+            print(f"wrkhse-check: {err}", file=sys.stderr)
+            code = err.code
+        except OSError as err:
+            print(f"wrkhse-check: {err}", file=sys.stderr)
+            code = 1
+    except Interrupted as err:
+        ignore_signals()
+        print(
+            f"wrkhse-check: interrupted by signal {err.signum}",
+            file=sys.stderr,
+        )
+        code = 128 + err.signum
+
+    ignore_signals()
     print(ADVISORY, file=sys.stderr)
 
     return code

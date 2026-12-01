@@ -1,6 +1,9 @@
 #!/bin/sh
 # Prove the container's own limits before running the command: kiri only
 # warns when a cgroup controller file is missing, so fail closed here.
+# Proved: memory, pids and cpu limits; no swap; the uid; no capabilities;
+# no-new-privileges; /work mounted read-only; /tmp a tmpfs of the expected
+# size; and, for offline kinds, loopback as the only network interface.
 set -eu
 
 fail() {
@@ -40,5 +43,46 @@ if [ "$WRKHSE_EXPECT_NETWORK" = none ]; then
         /proc/net/dev 2>/dev/null || echo unreadable)
     [ "$got" = "lo " ] || fail "network interfaces" lo "$got"
 fi
+
+mount_field() {
+    # The last line for a mount point wins: it is the mount on top.
+    awk -v m="$1" -v f="$2" '$2 == m { v = $f } END { print v }' \
+        /proc/self/mounts 2>/dev/null || true
+}
+
+got=$(id -u 2>/dev/null || echo unreadable)
+[ "$got" = "$WRKHSE_EXPECT_UID" ] || fail uid "$WRKHSE_EXPECT_UID" "$got"
+
+if [ -e /sys/fs/cgroup/memory.swap.max ]; then
+    expect_file /sys/fs/cgroup/memory.swap.max 0
+else
+    got=$(awk 'END { print NR - 1 }' /proc/swaps 2>/dev/null) \
+        || got=unreadable
+    [ "$got" = 0 ] || fail swap "no swap device" "$got"
+fi
+
+got=$(mount_field /work 4)
+case ",$got," in
+    *,ro,*) ;;
+    *) fail "/work mount" ro "${got:-unmounted}" ;;
+esac
+
+got=$(mount_field /tmp 3)
+[ "$got" = tmpfs ] || fail "/tmp type" tmpfs "${got:-unmounted}"
+
+got=$(mount_field /tmp 4 | awk -F, '{
+    for (i = 1; i <= NF; i++) {
+        if ($i !~ /^size=/) continue
+        v = substr($i, 6); u = substr(v, length(v)); m = 1
+        if (u == "k") m = 1024
+        else if (u == "m") m = 1048576
+        else if (u == "g") m = 1073741824
+        if (m > 1) v = substr(v, 1, length(v) - 1)
+        if (v ~ /^[0-9]+$/) printf "%.0f", v * m
+        else printf "bad"
+    }
+}')
+[ "$got" = "$WRKHSE_EXPECT_TMP_BYTES" ] \
+    || fail "/tmp size" "$WRKHSE_EXPECT_TMP_BYTES" "${got:-none}"
 
 exec "$@"
