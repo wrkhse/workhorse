@@ -79,13 +79,32 @@ Two slots exist. When both are busy, the command waits up to 900 seconds and
 then exits 75 with the holders listed. Waiters are not served in order: each
 polls for a free slot, and whichever polls first after one frees takes it.
 
+A crate cache lock follows the slot. `fetch` takes it exclusive and the offline
+kinds take it shared, because cargo's own package-cache lock lives inside each
+container and cannot coordinate them. A busy lock waits within the same 900
+second deadline as the slot, then exits 75 with `crate cache busy: …`.
+
 ## Interrupt a run
 
-An interrupt (SIGINT, SIGTERM or SIGHUP) at any point removes the container,
-prints the signal and the advisory banner, and exits 128 + n. The container's
-name is on the `slot` line printed when the run starts. The slot is held by the
-`docker container start --attach` child from before the container starts until
-it exits.
+A signal (SIGINT, SIGTERM or SIGHUP) only sets a flag. The wrapper acts on it at
+safe points: while it polls for the slot and the cache lock, before it creates
+the container, and every 0.5 seconds while the check runs. Cleanup is therefore
+never cut short: the container is killed and removed, `interrupted by signal N`
+and the advisory banner print, and the exit code is 128 + N. The container's
+name is on the `slot` line printed when the run starts.
+
+The wrapper and the `docker container start --attach` child both hold the slot
+and cache locks from before the container starts.
+
+- If the attach child dies while the container still runs, the wrapper reports
+  `attach client exited while container <name> was still <status>; no result`
+  and exits 1. It kills and removes the container, then releases the slot. A
+  result counts only when the engine reports the container exited.
+- If the wrapper is killed hard (SIGKILL), the attach child keeps the slot until
+  the container stops at its time limit.
+- If both die, the slot frees while the container may run on until its
+  in-container time limit. The next run prunes it once it has stopped and is an
+  hour old.
 
 ## Exit codes
 
@@ -94,12 +113,12 @@ it exits.
 | 0       | The check passed                                            |
 | 2       | Usage or configuration error                                |
 | 70      | The sandbox preflight failed in the container               |
-| 75      | Queue timeout: no free slot in time                         |
+| 75      | Queue timeout: no free slot, or the crate cache is busy     |
 | 78      | Image missing or stale, or crate cache not fetched          |
 | 124     | The check hit its time limit                                |
 | 137     | SIGKILL: the time limit's kill, or the out-of-memory killer |
 | 128 + n | Interrupted by signal n                                     |
-| 1       | Any other failure, such as a missing `docker` CLI           |
+| 1       | Any other failure: missing `docker` CLI, attach client lost |
 
 A 137 means one of two things, and the wrapper prints which from the engine's
 `OOMKilled` record: the check ran past its limit and was killed after the 20
@@ -193,20 +212,33 @@ and `WRKHSE_CHECK_CPUS=4`, because runners have 4 vCPUs. It proves:
   there is no network, and that the repo and the caches are read-only, each
   failing a write with EROFS
 - a full queue exits 75 with `queue timeout`
+- a busy crate cache lock exits 75 with `crate cache busy`
+- a run timeout of 20 seconds on a slow fixture exits 124
+- SIGINT in the middle of a run exits 130, prints the advisory banner and leaves
+  no container
+- killing a run's attach client exits 1, names the container in
+  `attach client exited while container` and leaves no container
 - no labelled containers remain
 
-Three environment variables tune a run.
+Exit 70 (a preflight mismatch) and exit 137 (out of memory) are not exercised in
+CI, because forcing an unenforced limit or an 8 GB allocation on a hosted runner
+is impractical. The preflight's fail-closed checks are the guard on kiri.
 
-| Name                         | Allowed           | Default |
-| ---------------------------- | ----------------- | ------- |
-| `WRKHSE_CHECK_CONTEXT`       | `kiri`, `default` | `kiri`  |
-| `WRKHSE_CHECK_CPUS`          | 1 to 6            | 6       |
-| `WRKHSE_CHECK_QUEUE_TIMEOUT` | 1 to 900 seconds  | 900     |
+Four environment variables tune a run.
+
+| Name                         | Allowed            | Default |
+| ---------------------------- | ------------------ | ------- |
+| `WRKHSE_CHECK_CONTEXT`       | `kiri`, `default`  | `kiri`  |
+| `WRKHSE_CHECK_CPUS`          | 1 to 6             | 6       |
+| `WRKHSE_CHECK_QUEUE_TIMEOUT` | 1 to 900 seconds   | 900     |
+| `WRKHSE_CHECK_RUN_TIMEOUT`   | 1 to 1800, CI only | none    |
 
 `WRKHSE_CHECK_CPUS` and `WRKHSE_CHECK_QUEUE_TIMEOUT` may only lower a limit.
-Each takes 1 to 3 ASCII digits, then must fall in its range; anything else
-exits 2. `WRKHSE_CHECK_CONTEXT=default` switches to the runner's own Docker
-engine and exits 2 unless `CI=true`.
+Each takes plain ASCII digits, no more than its upper bound has, and then must
+fall in its range; anything else exits 2.
+`WRKHSE_CHECK_RUN_TIMEOUT` lowers each kind's time limit to the smaller of the
+two, and exits 2 unless `CI=true`. `WRKHSE_CHECK_CONTEXT=default` switches to
+the runner's own Docker engine and exits 2 unless `CI=true`.
 
 ## Limits and risks
 

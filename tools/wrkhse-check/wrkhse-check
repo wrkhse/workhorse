@@ -11,23 +11,27 @@ Environment:
     WRKHSE_CHECK_CPUS           1..6, default 6 (--cpus and CARGO_BUILD_JOBS)
     WRKHSE_CHECK_QUEUE_TIMEOUT  1..900 seconds, default 900
     WRKHSE_CHECK_CONTEXT        kiri (default) or default
+    WRKHSE_CHECK_RUN_TIMEOUT    1..1800 seconds, CI only, no default
 
 WRKHSE_CHECK_CPUS and WRKHSE_CHECK_QUEUE_TIMEOUT may only lower a limit.
 WRKHSE_CHECK_CONTEXT=default switches to the runner's Docker engine and is
-refused unless CI=true.
+refused unless CI=true. WRKHSE_CHECK_RUN_TIMEOUT lowers the per-kind time
+limit and is refused unless CI=true.
 
 Exit codes:
     0 or the container's code   the check ran
     2                           usage or configuration error
     70                          sandbox preflight failed in the container
-    75                          queue timeout: no free slot in time
+    75                          queue timeout: no free slot in time, or
+                                crate cache lock busy
     78                          image missing or stale, or crate cache not
                                 fetched yet
     124                         the check hit its time limit
     137                         killed: the time limit's SIGKILL or the
                                 out-of-memory killer (the wrapper names which)
     128+n                       interrupted by signal n
-    1                           any other failure
+    1                           any other failure, including the attach
+                                client lost before the container exited
 """
 
 from __future__ import annotations
@@ -143,11 +147,29 @@ class Interrupted(BaseException):
         self.signum = signum
 
 
+class PendingSignal:
+    # The handler only records; check_interrupted() raises at safe points.
+    # A handler that raised could land inside a finally block or cleanup
+    # and skip removing the container or releasing the slot.
+    signum: int | None = None
+
+
+def record_signal(signum: int, _frame) -> None:
+    if PendingSignal.signum is None:
+        PendingSignal.signum = signum
+
+
+def check_interrupted() -> None:
+    if PendingSignal.signum is not None:
+        raise Interrupted(PendingSignal.signum)
+
+
 @dataclass(frozen=True)
 class Settings:
     context: str
     cpus: int
     queue_timeout_sec: int
+    run_timeout_sec: int | None
 
 
 CONTEXTS = ("kiri", "default")
@@ -161,9 +183,11 @@ def bounded_int(env: dict, name: str, high: int) -> int:
 
     message = f"{name} must be an integer from 1 to {high}"
 
+    max_len = len(str(high))
+
     # Checked before int(), which accepts signs, spaces, underscores and
     # non-ASCII digits.
-    if not (1 <= len(raw) <= 3 and raw.isascii() and raw.isdigit()):
+    if not (1 <= len(raw) <= max_len and raw.isascii() and raw.isdigit()):
         raise CheckError(message, 2)
 
     value = int(raw)
@@ -187,11 +211,29 @@ def load_settings(env: dict) -> Settings:
             2,
         )
 
+    run_timeout_sec = None
+
+    if "WRKHSE_CHECK_RUN_TIMEOUT" in env:
+        if env.get("CI") != "true":
+            raise CheckError(
+                "WRKHSE_CHECK_RUN_TIMEOUT is accepted only in CI (CI=true)", 2
+            )
+
+        run_timeout_sec = bounded_int(env, "WRKHSE_CHECK_RUN_TIMEOUT", 1800)
+
     return Settings(
         context=context,
         cpus=bounded_int(env, "WRKHSE_CHECK_CPUS", 6),
         queue_timeout_sec=bounded_int(env, "WRKHSE_CHECK_QUEUE_TIMEOUT", 900),
+        run_timeout_sec=run_timeout_sec,
     )
+
+
+def limit_for(check: Check, settings: Settings) -> int:
+    if settings.run_timeout_sec is None:
+        return check.timeout_sec
+
+    return min(check.timeout_sec, settings.run_timeout_sec)
 
 
 @dataclass
@@ -376,12 +418,13 @@ def describe_holders() -> str:
     return "\n".join(lines)
 
 
-def acquire_slot(queue_timeout_sec: int) -> tuple[int, int]:
+def acquire_slot(deadline: float, queue_timeout_sec: int) -> tuple[int, int]:
     open_state_dir()
-    deadline = time.monotonic() + queue_timeout_sec
     announced = False
 
     while True:
+        check_interrupted()
+
         for slot in range(MAX_CONCURRENT):
             fd = try_slot(slot)
 
@@ -404,6 +447,41 @@ def acquire_slot(queue_timeout_sec: int) -> tuple[int, int]:
             announced = True
 
         time.sleep(QUEUE_POLL_SEC)
+
+
+def acquire_cache(check: Check, deadline: float) -> int:
+    # Cargo's package-cache lock lives in each container's own CARGO_HOME,
+    # so it does not coordinate across containers. A fetch unpacking crates
+    # while an offline run reads them can fail that run, so fetch takes
+    # this lock exclusive and offline kinds take it shared.
+    path = STATE_DIR / "cache.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    offline = check.network == "none"
+    mode = fcntl.LOCK_SH if offline else fcntl.LOCK_EX
+
+    try:
+        while True:
+            check_interrupted()
+
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+
+                return fd
+            except BlockingIOError:
+                pass
+
+            if time.monotonic() >= deadline:
+                holder = (
+                    "a fetch holds it" if offline
+                    else "offline runs are reading it"
+                )
+
+                raise CheckError(f"crate cache busy: {holder}", 75)
+
+            time.sleep(QUEUE_POLL_SEC)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def record_holder(fd: int, text: str) -> None:
@@ -469,13 +547,13 @@ def build_create_args(
 
     args.append(IMAGE)
     args += ["wrkhse-preflight", "timeout", f"--kill-after={KILL_AFTER_SEC}"]
-    args.append(str(check.timeout_sec))
+    args.append(str(limit_for(check, settings)))
     args += check.argv
 
     return args
 
 
-def report_exit(check: Check, code: int, oom: bool) -> None:
+def report_exit(limit: int, code: int, oom: bool) -> None:
     if oom:
         print(
             "wrkhse-check: killed by the out-of-memory killer at "
@@ -484,36 +562,22 @@ def report_exit(check: Check, code: int, oom: bool) -> None:
         )
     elif code == 137:
         print(
-            f"wrkhse-check: check killed after its {check.timeout_sec}s limit "
+            f"wrkhse-check: check killed after its {limit}s limit "
             "(SIGKILL after --kill-after)",
             file=sys.stderr,
         )
     elif code == 124:
         print(
-            f"wrkhse-check: check hit its {check.timeout_sec}s limit inside "
-            "the container",
+            f"wrkhse-check: check hit its {limit}s limit inside the container",
             file=sys.stderr,
         )
     elif code == 70:
         print("wrkhse-check: sandbox preflight failed", file=sys.stderr)
 
 
-def await_exit(
-    docker: tuple[str, ...], name: str, handles: Handles, check: Check
-) -> int:
-    host_timeout = check.timeout_sec + HOST_GRACE_SEC
-
-    try:
-        handles.attach.wait(timeout=host_timeout)
-    except subprocess.TimeoutExpired:
-        print(
-            f"wrkhse-check: container exceeded {host_timeout}s, killing it",
-            file=sys.stderr,
-        )
-
-        return 124
-
-    # The attach child's own status is not trusted: the engine's record is.
+def read_result(docker: tuple[str, ...], name: str, limit: int) -> int:
+    # The attach child's own status is not trusted: the engine's record is,
+    # and only an exited container has a result.
     state_format = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}"
     state = run_docker(
         docker, ["container", "inspect", "--format", state_format, name]
@@ -528,16 +592,51 @@ def await_exit(
     if status == "created":
         raise CheckError("docker start failed; the container never ran", 1)
 
+    if status != "exited":
+        raise CheckError(
+            f"attach client exited while container {name} was still "
+            f"{status}; no result",
+            1,
+        )
+
     code = int(code_text)
-    report_exit(check, code, oom == "true")
+    report_exit(limit, code, oom == "true")
 
     return code
 
 
+def await_exit(
+    docker: tuple[str, ...], name: str, handles: Handles, limit: int
+) -> int:
+    host_timeout = limit + HOST_GRACE_SEC
+    deadline = time.monotonic() + host_timeout
+
+    # Polled so a recorded signal is noticed while the check runs.
+    while True:
+        try:
+            handles.attach.wait(timeout=QUEUE_POLL_SEC)
+
+            break
+        except subprocess.TimeoutExpired:
+            check_interrupted()
+
+        if time.monotonic() >= deadline:
+            print(
+                f"wrkhse-check: container exceeded {host_timeout}s, "
+                "killing it",
+                file=sys.stderr,
+            )
+
+            return 124
+
+    return read_result(docker, name, limit)
+
+
 def execute(
     docker: tuple[str, ...], name: str, create_args: list[str],
-    check: Check, lock_fd: int, handles: Handles,
+    limit: int, lock_fds: tuple[int, int], handles: Handles,
 ) -> int:
+    check_interrupted()
     created = run_docker(docker, create_args)
 
     if created.returncode != 0:
@@ -546,16 +645,18 @@ def execute(
         )
 
     # One child starts the container and streams its output. It inherits
-    # the slot lock before the container starts and outlives this process,
-    # so the slot stays held until the container has genuinely stopped.
+    # the slot and cache locks before the container starts and outlives
+    # this process, so both stay held until the container has genuinely
+    # stopped.
     handles.attach = subprocess.Popen(
         [*docker, "container", "start", "--attach", name],
         stdin=subprocess.DEVNULL,
-        pass_fds=(lock_fd,),
+        pass_fds=lock_fds,
         start_new_session=True,
     )
+    check_interrupted()
 
-    return await_exit(docker, name, handles, check)
+    return await_exit(docker, name, handles, limit)
 
 
 def stop_process(proc: subprocess.Popen | None) -> None:
@@ -567,11 +668,6 @@ def stop_process(proc: subprocess.Popen | None) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-
-
-def ignore_signals() -> None:
-    for signum in SIGNALS:
-        signal.signal(signum, signal.SIG_IGN)
 
 
 def remove_container(
@@ -611,10 +707,9 @@ def remove_container(
 
 
 def cleanup(docker: tuple[str, ...], name: str, handles: Handles) -> None:
-    ignore_signals()
-
     # Cleanup runs in a finally block; an exception here would replace the
-    # exit code and print a traceback.
+    # exit code and print a traceback. Signals only set a flag, so they
+    # cannot interrupt it.
     try:
         remove_container(docker, name, handles)
     except Exception as err:
@@ -625,29 +720,26 @@ def cleanup(docker: tuple[str, ...], name: str, handles: Handles) -> None:
         )
 
 
-def raise_interrupted(signum: int, _frame) -> None:
-    raise Interrupted(signum)
-
-
 def run_container(
     docker: tuple[str, ...], repo: Path, kind: str, settings: Settings,
-    slot: int, lock_fd: int,
+    slot: int, lock_fds: tuple[int, int],
 ) -> int:
     name = f"wrkhse-check-{secrets.token_hex(8)}"
     check = CHECKS[kind]
+    limit = limit_for(check, settings)
     create_args = build_create_args(name, repo, kind, check, settings)
     handles = Handles()
 
     try:
         record_holder(
-            lock_fd, f"pid={os.getpid()} container={name} {kind} {repo}"
+            lock_fds[0], f"pid={os.getpid()} container={name} {kind} {repo}"
         )
         print(
             f"wrkhse-check: slot {slot}, {kind} on {repo} ({name})",
             file=sys.stderr,
         )
 
-        return execute(docker, name, create_args, check, lock_fd, handles)
+        return execute(docker, name, create_args, limit, lock_fds, handles)
     except Interrupted as err:
         print(
             f"wrkhse-check: interrupted by signal {err.signum}",
@@ -680,17 +772,22 @@ def run(argv: list[str]) -> int:
     docker = find_docker(settings)
     ensure_image(docker, settings)
     ensure_caches(docker, CHECKS[kind])
-    slot, lock_fd = acquire_slot(settings.queue_timeout_sec)
+    # The slot and the cache lock share one queue deadline.
+    deadline = time.monotonic() + settings.queue_timeout_sec
+    slot, lock_fd = acquire_slot(deadline, settings.queue_timeout_sec)
+    cache_fd = acquire_cache(CHECKS[kind], deadline)
     prune_stale(docker)
 
-    return run_container(docker, repo, kind, settings, slot, lock_fd)
+    return run_container(
+        docker, repo, kind, settings, slot, (lock_fd, cache_fd)
+    )
 
 
 def main(argv: list[str]) -> int:
-    # Installed before anything else, so every signal from here on unwinds
-    # through the handlers below and the banner.
+    # Installed before anything else, so every signal from here on is
+    # recorded and surfaces at the next safe point.
     for signum in SIGNALS:
-        signal.signal(signum, raise_interrupted)
+        signal.signal(signum, record_signal)
 
     try:
         try:
@@ -702,14 +799,12 @@ def main(argv: list[str]) -> int:
             print(f"wrkhse-check: {err}", file=sys.stderr)
             code = 1
     except Interrupted as err:
-        ignore_signals()
         print(
             f"wrkhse-check: interrupted by signal {err.signum}",
             file=sys.stderr,
         )
         code = 128 + err.signum
 
-    ignore_signals()
     print(ADVISORY, file=sys.stderr)
 
     return code
