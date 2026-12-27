@@ -50,15 +50,11 @@ These are design specs, not runtime promises.
   and [SDK](https://github.com/wrkhse/sourcefed/tree/main/packages/sdk).
 - **Chauffeur:** [core](https://github.com/wrkhse/chauffeur/tree/v2/crates/core)
   and [daemon](https://github.com/wrkhse/chauffeur/tree/v2/crates/daemon).
-- **tack:** [OpenCode adapter](https://github.com/wrkhse/tack/tree/main/adapters/opencode)
-  and [daemon](https://github.com/wrkhse/tack/tree/main/crates/daemon/src).
+- **tack:** [agent adapters](https://github.com/wrkhse/tack/tree/main/lib/runtime/adapters)
+  and [daemon](https://github.com/wrkhse/tack/tree/main/lib/daemon).
 - **barn:** the [CLI crate](https://github.com/wrkhse/barn/tree/main/crates/barn)
   holds the command-line surface.
 
 Master issues: [barn#1](https://github.com/wrkhse/barn/issues/1),
-[tack#1](https://github.com/wrkhse/tack/issues/1),
 [sourcefed#3](https://github.com/wrkhse/sourcefed/issues/3),
 [Chauffeur v2#43](https://github.com/wrkhse/chauffeur/issues/43).
-
-Telemetry is a tack module; its design is in
-[tack#90](https://github.com/wrkhse/tack/issues/90).
