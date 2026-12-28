@@ -170,8 +170,8 @@ export const hub = {
       branch: "main",
       summary: "Write a coding-agent plugin once and run it in every agent",
       overview: "README.md",
-      design: ["docs/plans/**/*.md"],
-      code: ["src/**/README.md"],
+      guides: ["docs/plugins.md", "docs/limits.md"],
+      code: ["plugins/*/README.md"],
       plan: 1,
     },
     {

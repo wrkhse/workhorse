@@ -65,13 +65,13 @@ flowchart TB
 This is how I think about each project's design, including pieces that are
 not built yet:
 
-| Project   | Core                                                                                        | Extensions                                                                     | Connections                                                    | Status                                                                          |
-| --------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| tack      | a universal agent adapter: one plugin, every harness                                        | Rust plugin builder; daemon, client, skills and transport modules              | generated harness adapters, framed channel, MCP server and CLI | Four harness adapters shipped (v0.1.0-rc.6); plugin boundary planned (#23, #89) |
-| barn      | a sandbox and runtime-stall engine                                                          | typed stalls and per-plugin config, Luau and JavaScript runtimes               | tack connects to barn; `control` JSON-RPC; listeners; CLI      | slice 1 in progress (#21); runtime stalls planned (#23)                         |
-| sourcefed | a source event manager: takes in events from every source and feeds them on                 | Rust-defined sources and hooks with scripted logic, including Chauffeur triage | tack: agent tools, MCP, CLI, client                            | TypeScript version live; sourcefed-core prerelease core-v0.1.0-rc.1 (#86 open)  |
-| Chauffeur | a judgment engine: classifies or judges input against the schema and parameters you give it | rules, rulebooks, judges and Rust-defined plugins with scripted logic          | tack: harness adapters, CLI, `ask_chauffeur`; sourcefed hooks  | Rust core in progress (#57)                                                     |
-| atelier   | fast contained CI, a versioned results file, one check per gate                             | presets write results; opt-in apps read them or request runs via sourcefed     | agents through tack; moon and GitHub checks                    | presets shipped (#87); metrics (#88) and review (#89) open                      |
+| Project   | Core                                                                                        | Extensions                                                                     | Connections                                                   | Status                                                                         |
+| --------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| tack      | a universal agent adapter: one plugin, every harness                                        | tools, hooks, background work and Lua scripts                                  | adapters for Claude Code, OpenCode, Codex and Pi; MCP and CLI | rewritten in Blood; all four adapters work                                     |
+| barn      | a sandbox and runtime-stall engine                                                          | typed stalls and per-plugin config, Luau and JavaScript runtimes               | tack connects to barn; `control` JSON-RPC; listeners; CLI     | slice 1 in progress (#21); runtime stalls planned (#23)                        |
+| sourcefed | a source event manager: takes in events from every source and feeds them on                 | Rust-defined sources and hooks with scripted logic, including Chauffeur triage | tack: agent tools, MCP, CLI, client                           | TypeScript version live; sourcefed-core prerelease core-v0.1.0-rc.1 (#86 open) |
+| Chauffeur | a judgment engine: classifies or judges input against the schema and parameters you give it | rules, rulebooks, judges and Rust-defined plugins with scripted logic          | tack: harness adapters, CLI, `ask_chauffeur`; sourcefed hooks | Rust core in progress (#57)                                                    |
+| atelier   | fast contained CI, a versioned results file, one check per gate                             | presets write results; opt-in apps read them or request runs via sourcefed     | agents through tack; moon and GitHub checks                   | presets shipped (#87); metrics (#88) and review (#89) open                     |
 
 tack is how tools reach agents: sourcefed and Chauffeur are tools built on tack,
 so their connections are the ones tack builds. atelier's core runs contained CI
@@ -89,8 +89,16 @@ The plugin boundary design is in
 [workhorse#55](https://github.com/wrkhse/workhorse/issues/55),
 [barn#23](https://github.com/wrkhse/barn/issues/23),
 [tack#23](https://github.com/wrkhse/tack/issues/23) and
-[tack#89](https://github.com/wrkhse/tack/issues/89). Its implementation is
-planned.
+[tack#89](https://github.com/wrkhse/tack/issues/89). It will not be
+built as written.
+
+**Decided on 2026-12-28:** sourcefed, Chauffeur and atelier will be rewritten in
+[Blood](https://github.com/anomalyco/blood) as tack plugins, each in its own
+repository. tack itself is already written in Blood and does not use barn. This
+replaces the boundary described below, with its Rust plugins and barn stalls.
+tack's repository holds the first Blood versions of sourcefed and Chauffeur,
+which will move to their own repositories. The rewrite has not started in those
+three repositories, so the table above still describes their current code.
 
 Plugins are defined in Rust; each project has its own plugin crate. The
 project's Core implements the stall library's Core trait with `install` and
