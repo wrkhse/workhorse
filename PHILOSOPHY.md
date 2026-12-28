@@ -89,10 +89,16 @@ The plugin boundary design is in
 [workhorse#55](https://github.com/wrkhse/workhorse/issues/55),
 [barn#23](https://github.com/wrkhse/barn/issues/23),
 [tack#23](https://github.com/wrkhse/tack/issues/23) and
-[tack#89](https://github.com/wrkhse/tack/issues/89). Its implementation is
-planned. tack has since been rewritten in Blood and does not use barn, so what
-this design says about tack is not how tack works today. Its repository also
-has its own sourcefed and Chauffeur, as plugins.
+[tack#89](https://github.com/wrkhse/tack/issues/89). It will not be
+built as written.
+
+**Decided on 2026-12-28:** sourcefed, Chauffeur and atelier will be rewritten in
+[Blood](https://github.com/anomalyco/blood) as tack plugins, each in its own
+repository. tack itself is already written in Blood and does not use barn. This
+replaces the boundary described below, with its Rust plugins and barn stalls.
+tack's repository holds the first Blood versions of sourcefed and Chauffeur,
+which will move to their own repositories. The rewrite has not started in those
+three repositories, so the table above still describes their current code.
 
 Plugins are defined in Rust; each project has its own plugin crate. The
 project's Core implements the stall library's Core trait with `install` and
